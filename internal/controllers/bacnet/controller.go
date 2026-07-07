@@ -25,6 +25,17 @@ const (
 	ObjectTypeMultiStateValue uint16 = 19
 )
 
+// BACnet error class/code not defined in the library.
+const (
+	ErrorClassProperty       uint8 = 2
+	ErrorCodeInvalidDataType uint8 = 9
+)
+
+// errInvalidDataType is returned when a written value's datatype does not match
+// the target object's PresentValue datatype; it maps to a BACnet
+// invalid-data-type error.
+var errInvalidDataType = errors.New("value datatype does not match object type")
+
 // objectKey identifies a BACnet object by type and instance.
 type objectKey struct {
 	ObjectType uint16
@@ -221,12 +232,13 @@ type readPropertyRequest struct {
 	PropertyId uint8
 }
 
-// writePropertyRequest holds the decoded fields from a ConfirmedWriteProperty.
+// writePropertyRequest holds the decoded header fields from a
+// ConfirmedWriteProperty. The value is decoded separately, once the target
+// object (and thus its expected datatype) is known.
 type writePropertyRequest struct {
 	ObjectType uint16
 	InstanceId uint32
 	PropertyId uint8
-	Value      float32
 }
 
 // decodeReadProperty extracts fields from a ConfirmedReadProperty using correct bit math.
@@ -247,11 +259,13 @@ func decodeReadProperty(msg *services.ConfirmedReadProperty) (readPropertyReques
 	return readPropertyRequest{ObjectType: objType, InstanceId: instN, PropertyId: propId}, nil
 }
 
-// decodeWriteProperty extracts fields from a ConfirmedWriteProperty using correct bit math.
-// The upstream library's Decode has the same ObjectIdentifier bit-shift bug.
+// decodeWriteProperty extracts the header fields from a ConfirmedWriteProperty
+// using correct bit math (the upstream library's Decode has the same
+// ObjectIdentifier bit-shift bug). The value at index 2 is left for the handler
+// to decode once the object's expected datatype is known.
 func decodeWriteProperty(msg *services.ConfirmedWriteProperty) (writePropertyRequest, error) {
 	// After parsing, the APDU objects (with opening/closing tags stripped) are:
-	// [0] ObjectIdentifier, [1] PropertyIdentifier, [2] Real(value), [3] Null, [4] Priority
+	// [0] ObjectIdentifier, [1] PropertyIdentifier, [2] value, [3] Null, [4] Priority
 	if len(msg.APDU.Objects) < 3 {
 		return writePropertyRequest{}, fmt.Errorf("expected >=3 objects, got %d", len(msg.APDU.Objects))
 	}
@@ -263,11 +277,7 @@ func decodeWriteProperty(msg *services.ConfirmedWriteProperty) (writePropertyReq
 	if err != nil {
 		return writePropertyRequest{}, err
 	}
-	value, err := decodeReal(msg.APDU.Objects[2])
-	if err != nil {
-		return writePropertyRequest{}, err
-	}
-	return writePropertyRequest{ObjectType: objType, InstanceId: instN, PropertyId: propId, Value: value}, nil
+	return writePropertyRequest{ObjectType: objType, InstanceId: instN, PropertyId: propId}, nil
 }
 
 // decodeObjectIdentifier correctly decodes a BACnet Object Identifier from raw APDU payload.
@@ -308,6 +318,37 @@ func decodeReal(payload objects.APDUPayload) (float32, error) {
 	}
 	bits := binary.BigEndian.Uint32(obj.Data)
 	return math.Float32frombits(bits), nil
+}
+
+// decodeWriteValue decodes a written PresentValue as the BACnet datatype the
+// target object type defines: Real for Analog objects, Enumerated (BinaryPV) for
+// Binary Value, Unsigned for Multi-State Value. Any other datatype is rejected
+// with errInvalidDataType — a real device does not silently coerce a mismatched
+// type. Every field is stored as float32.
+func decodeWriteValue(objType uint16, payload objects.APDUPayload) (float32, error) {
+	obj, ok := payload.(*objects.Object)
+	if !ok {
+		return 0, errors.New("wrong payload type")
+	}
+	switch objType {
+	case ObjectTypeBinaryValue:
+		if obj.TagNumber != objects.TagEnumerated {
+			return 0, errInvalidDataType
+		}
+		v, err := objects.DecEnumerated(obj)
+		return float32(v), err
+	case ObjectTypeMultiStateValue:
+		if obj.TagNumber != objects.TagUnsignedInteger {
+			return 0, errInvalidDataType
+		}
+		v, err := objects.DecUnisgnedInteger(obj)
+		return float32(v), err
+	default: // AnalogInput, AnalogValue
+		if obj.TagNumber != objects.TagReal {
+			return 0, errInvalidDataType
+		}
+		return decodeReal(obj)
+	}
 }
 
 // handleReadProperty decodes a ReadProperty request and responds with ComplexACK or Error.
@@ -357,7 +398,6 @@ func (c *Controller) handleWriteProperty(msg *services.ConfirmedWriteProperty, a
 		"object_type", dec.ObjectType,
 		"instance", dec.InstanceId,
 		"property", dec.PropertyId,
-		"value", dec.Value,
 	)
 
 	if dec.PropertyId != objects.PropertyIdPresentValue {
@@ -379,7 +419,22 @@ func (c *Controller) handleWriteProperty(msg *services.ConfirmedWriteProperty, a
 		return
 	}
 
-	if err := prop.write(c.svc, dec.Value); err != nil {
+	// Decode the value as the object's datatype; reject a mismatch as a real
+	// device would (invalid-data-type) rather than coercing it.
+	value, err := decodeWriteValue(dec.ObjectType, msg.APDU.Objects[2])
+	if err != nil {
+		c.log.Warn("bacnet write_property value decode failed", "err", err)
+		if errors.Is(err, errInvalidDataType) {
+			c.sendError(addr, msg.APDU.InvokeID, services.ServiceConfirmedWriteProperty,
+				ErrorClassProperty, ErrorCodeInvalidDataType)
+		} else {
+			c.sendError(addr, msg.APDU.InvokeID, services.ServiceConfirmedWriteProperty,
+				objects.ErrorClassService, objects.ErrorCodeServiceRequestDenied)
+		}
+		return
+	}
+
+	if err := prop.write(c.svc, value); err != nil {
 		c.log.Warn("bacnet write_property apply failed", "err", err)
 		c.sendError(addr, msg.APDU.InvokeID, services.ServiceConfirmedWriteProperty,
 			objects.ErrorClassService, objects.ErrorCodeServiceRequestDenied)
@@ -414,9 +469,32 @@ func (c *Controller) respondIAm(addr net.Addr) error {
 	return c.send(b, addr)
 }
 
-// sendComplexACK sends a ReadProperty success response.
+// encodePresentValue builds the application-tagged PresentValue object for an
+// object type. BACnet clients expect a datatype that matches the object type, so
+// we encode AnalogInput/AnalogValue as Real, BinaryValue as Enumerated (BinaryPV)
+// and MultiStateValue as Unsigned rather than transporting everything as Real.
+func encodePresentValue(objType uint16, value float32) objects.APDUPayload {
+	switch objType {
+	case ObjectTypeBinaryValue:
+		return objects.EncEnumerated(uint8(value))
+	case ObjectTypeMultiStateValue:
+		return objects.EncUnsignedInteger16(uint16(value))
+	default: // AnalogInput, AnalogValue
+		return objects.EncReal(value)
+	}
+}
+
+// sendComplexACK sends a ReadProperty success response. It builds the object list
+// directly (rather than services.ComplexACKObjects, which always emits a Real) so
+// the PresentValue is encoded with the datatype matching the object type.
 func (c *Controller) sendComplexACK(addr net.Addr, invokeID uint8, objType uint16, instN uint32, propID uint8, value float32) {
-	objs := services.ComplexACKObjects(objType, instN, propID, value)
+	objs := []objects.APDUPayload{
+		objects.EncObjectIdentifier(true, 0, objType, instN),
+		objects.EncPropertyIdentifier(true, 1, propID),
+		objects.EncOpeningTag(3),
+		encodePresentValue(objType, value),
+		objects.EncClosingTag(3),
+	}
 	apdu := plumbing.NewAPDU(plumbing.ComplexAck, services.ServiceConfirmedReadProperty, objs)
 	apdu.InvokeID = invokeID
 
