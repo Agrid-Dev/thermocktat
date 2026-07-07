@@ -31,6 +31,8 @@ The controller implements BACnet/IP over UDP and handles three services:
 
 Only `PresentValue` (property ID 85) is supported. Requests for other properties receive an Error response.
 
+`PresentValue` is encoded with the BACnet datatype that matches the object type — `Real` for Analog objects, `Enumerated` for Binary Value, and `Unsigned` for Multi-State Value — so a conformant client (e.g. bacpypes3) decodes each object with its expected datatype. A write must use that same datatype; a value of any other datatype is rejected with an `invalid-data-type` error rather than coerced.
+
 ## Object mapping
 
 | BACnet Object | Instance | Variable | Access |
@@ -46,16 +48,17 @@ Only `PresentValue` (property ID 85) is supported. Requests for other properties
 
 ### Value encoding
 
-- **Temperatures** (AI:0, AV:0, AV:1, AV:2): IEEE 754 float32 in degrees Celsius.
-- **Fault Code** (AV:3): integer transported as float32 (truncated to int on write).
-- **Enabled** (BV:0): `1.0` = active, `0.0` = inactive.
-- **Mode** (MSV:0): `1` = heat, `2` = cool, `3` = fan, `4` = auto.
-- **Fan Speed** (MSV:1): `1` = auto, `2` = low, `3` = medium, `4` = high.
+- **Temperatures** (AI:0, AV:0, AV:1, AV:2): `Real` — IEEE 754 float32 in degrees Celsius.
+- **Fault Code** (AV:3): `Real` — integer transported as float32 (truncated to int on write).
+- **Enabled** (BV:0): `Enumerated` — `1` = active, `0` = inactive.
+- **Mode** (MSV:0): `Unsigned` — `1` = heat, `2` = cool, `3` = fan, `4` = auto.
+- **Fan Speed** (MSV:1): `Unsigned` — `1` = auto, `2` = low, `3` = medium, `4` = high.
 
 ## Error handling
 
 - Reading or writing an unknown object returns `ErrorClassObject` / `ErrorCodeUnknownObject`.
 - Writing to a read-only object (Analog Input) returns `ErrorClassService` / `ErrorCodeServiceRequestDenied`.
+- Writing a value whose datatype doesn't match the object type returns `ErrorClassProperty` / `ErrorCodeInvalidDataType`.
 - Requesting a property other than `PresentValue` returns `ErrorClassService` / `ErrorCodeServiceRequestDenied`.
 
 ## Known library issues

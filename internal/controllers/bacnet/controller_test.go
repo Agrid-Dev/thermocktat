@@ -2,6 +2,7 @@ package bacnetctrl
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"net"
 	"testing"
@@ -98,6 +99,47 @@ func buildWriteProperty(objectType uint16, instance uint32, propertyId uint8, va
 	return b
 }
 
+// buildWritePropertyValue builds a WriteProperty request whose PresentValue is
+// the given application-tagged object, so tests can exercise the non-Real
+// datatypes (Enumerated, Unsigned, Signed) a conformant client encodes per
+// object type. Mirrors services.ConfirmedWritePropertyObjects, swapping only the
+// value object at index 3.
+func buildWritePropertyValue(t *testing.T, objType uint16, instance uint32, value objects.APDUPayload) []byte {
+	t.Helper()
+	bvlc := plumbing.NewBVLC(plumbing.BVLCFuncUnicast)
+	npdu := plumbing.NewNPDU(false, false, false, true)
+	c := services.NewConfirmedWriteProperty(bvlc, npdu)
+	c.APDU.Service = services.ServiceConfirmedWriteProperty
+	c.APDU.MaxSize = 5
+	c.APDU.InvokeID = 1
+	c.APDU.Objects = []objects.APDUPayload{
+		objects.EncObjectIdentifier(true, 0, objType, instance),
+		objects.EncPropertyIdentifier(true, 1, objects.PropertyIdPresentValue),
+		objects.EncOpeningTag(3),
+		value,
+		objects.EncNull(),
+		objects.EncClosingTag(3),
+		objects.EncPriority(true, 4, 16),
+	}
+	c.SetLength()
+	b, err := c.MarshalBinary()
+	if err != nil {
+		t.Fatalf("marshal typed write property: %v", err)
+	}
+	return b
+}
+
+// encSignedInteger encodes a one-byte application-tagged Signed integer, matching
+// how bacpypes3 encodes a small Python int on the wire.
+func encSignedInteger(v int8) *objects.Object {
+	return &objects.Object{
+		TagNumber: objects.TagSignedInteger,
+		TagClass:  false,
+		Length:    1,
+		Data:      []byte{byte(v)},
+	}
+}
+
 func buildWhoIs() []byte {
 	bvlc := plumbing.NewBVLC(plumbing.BVLCFuncUnicast)
 	npdu := plumbing.NewNPDU(false, false, false, false)
@@ -111,28 +153,64 @@ func buildWhoIs() []byte {
 	return b
 }
 
-// parseComplexACKValue parses a ComplexACK response and returns just the PresentValue.
-// Uses our own decodeObjectIdentifier to work around the library's bit-shift bug.
+// complexACKValueObject extracts the PresentValue object from a ComplexACK.
+//
+// It parses the APDU directly (skipping the fixed BVLC(4)+NPDU(2) the controller
+// emits) rather than via bacnet.Parse: the library's ComplexACK.UnmarshalBinary
+// rejects any packet shorter than a 4-byte Real value, so it can't parse the
+// Enumerated (1-byte) and Unsigned (2-byte) present-values we now emit. A real
+// client stack (bacpypes3) parses them fine; this keeps the test able to as well.
+func complexACKValueObject(t *testing.T, data []byte) *objects.Object {
+	t.Helper()
+	apdu := &plumbing.APDU{}
+	if err := apdu.UnmarshalBinary(data[6:]); err != nil {
+		t.Fatalf("parse APDU: %v", err)
+	}
+	// Objects after parsing (opening/closing tags dropped):
+	// [0] ObjectIdentifier, [1] PropertyIdentifier, [2] value.
+	if len(apdu.Objects) < 3 {
+		t.Fatalf("APDU objects: got %d, want >= 3", len(apdu.Objects))
+	}
+	obj, ok := apdu.Objects[2].(*objects.Object)
+	if !ok {
+		t.Fatalf("value object: got %T, want *objects.Object", apdu.Objects[2])
+	}
+	return obj
+}
+
+// decodeValueByTag decodes a read PresentValue by its application tag, the way a
+// client decodes a response whose datatype depends on the object type
+// (Real / Enumerated / Unsigned).
+func decodeValueByTag(obj *objects.Object) (float32, error) {
+	switch obj.TagNumber {
+	case objects.TagReal:
+		return decodeReal(obj)
+	case objects.TagEnumerated:
+		v, err := objects.DecEnumerated(obj)
+		return float32(v), err
+	case objects.TagUnsignedInteger:
+		v, err := objects.DecUnisgnedInteger(obj)
+		return float32(v), err
+	default:
+		return 0, fmt.Errorf("unexpected value tag %d", obj.TagNumber)
+	}
+}
+
+// parseComplexACKValue returns the PresentValue of a ComplexACK response.
 func parseComplexACKValue(t *testing.T, data []byte) float32 {
 	t.Helper()
-	pkt, err := bacnet.Parse(data)
-	if err != nil {
-		t.Fatalf("parse response: %v", err)
-	}
-	cack, ok := pkt.(*services.ComplexACK)
-	if !ok {
-		t.Fatalf("expected ComplexACK, got %T", pkt)
-	}
-	// ComplexACK objects after parsing (opening/closing tags stripped):
-	// [0] ObjectIdentifier, [1] PropertyIdentifier, [2] Real(value)
-	if len(cack.APDU.Objects) < 3 {
-		t.Fatalf("ComplexACK objects: got %d, want >= 3", len(cack.APDU.Objects))
-	}
-	val, err := decodeReal(cack.APDU.Objects[2])
+	val, err := decodeValueByTag(complexACKValueObject(t, data))
 	if err != nil {
 		t.Fatalf("decode ComplexACK value: %v", err)
 	}
 	return val
+}
+
+// complexACKValueTag returns the application tag number of the PresentValue in a
+// ComplexACK, so tests can assert the wire datatype per object type.
+func complexACKValueTag(t *testing.T, data []byte) uint8 {
+	t.Helper()
+	return complexACKValueObject(t, data).TagNumber
 }
 
 // assertSimpleACK asserts the response is a SimpleACK for the given service.
@@ -182,10 +260,26 @@ func readValue(t *testing.T, conn *net.UDPConn, objType uint16, instance uint32)
 	return parseComplexACKValue(t, resp)
 }
 
-// writeValue is a helper that sends a WriteProperty and asserts SimpleACK.
+// writeValue sends a Real WriteProperty (for Analog objects) and asserts SimpleACK.
 func writeValue(t *testing.T, conn *net.UDPConn, objType uint16, instance uint32, value float32) {
 	t.Helper()
 	resp := sendAndReceive(t, conn, buildWriteProperty(objType, instance, objects.PropertyIdPresentValue, value))
+	assertSimpleACK(t, resp, services.ServiceConfirmedWriteProperty)
+}
+
+// writeEnumerated sends an Enumerated WriteProperty (for Binary Value, i.e.
+// BinaryPV) and asserts SimpleACK.
+func writeEnumerated(t *testing.T, conn *net.UDPConn, objType uint16, instance uint32, value uint8) {
+	t.Helper()
+	resp := sendAndReceive(t, conn, buildWritePropertyValue(t, objType, instance, objects.EncEnumerated(value)))
+	assertSimpleACK(t, resp, services.ServiceConfirmedWriteProperty)
+}
+
+// writeUnsigned sends an Unsigned WriteProperty (for Multi-State Value) and
+// asserts SimpleACK.
+func writeUnsigned(t *testing.T, conn *net.UDPConn, objType uint16, instance uint32, value uint16) {
+	t.Helper()
+	resp := sendAndReceive(t, conn, buildWritePropertyValue(t, objType, instance, objects.EncUnsignedInteger16(value)))
 	assertSimpleACK(t, resp, services.ServiceConfirmedWriteProperty)
 }
 
@@ -273,13 +367,6 @@ func TestReadProperty_Enabled(t *testing.T) {
 	if val != 1 {
 		t.Fatalf("enabled=true: got %f want 1", val)
 	}
-
-	// Write false via BACnet, then read back (avoids race on fake.S)
-	writeValue(t, conn, ObjectTypeBinaryValue, 0, 0)
-	val = readValue(t, conn, ObjectTypeBinaryValue, 0)
-	if val != 0 {
-		t.Fatalf("enabled=false: got %f want 0", val)
-	}
 }
 
 func TestReadProperty_Mode(t *testing.T) {
@@ -322,10 +409,11 @@ func TestWriteProperty_TemperatureSetpoint(t *testing.T) {
 }
 
 func TestWriteProperty_Enabled(t *testing.T) {
+	// A Binary Value is written as an Enumerated (BinaryPV).
 	_, conn, cleanup := startController(t)
 	defer cleanup()
 
-	writeValue(t, conn, ObjectTypeBinaryValue, 0, 0)
+	writeEnumerated(t, conn, ObjectTypeBinaryValue, 0, 0)
 	val := readValue(t, conn, ObjectTypeBinaryValue, 0)
 	if val != 0 {
 		t.Fatalf("enabled: got %f want 0", val)
@@ -333,10 +421,11 @@ func TestWriteProperty_Enabled(t *testing.T) {
 }
 
 func TestWriteProperty_Mode(t *testing.T) {
+	// A Multi-State Value is written as an Unsigned.
 	_, conn, cleanup := startController(t)
 	defer cleanup()
 
-	writeValue(t, conn, ObjectTypeMultiStateValue, 0, 1) // ModeHeat
+	writeUnsigned(t, conn, ObjectTypeMultiStateValue, 0, 1) // ModeHeat
 	val := readValue(t, conn, ObjectTypeMultiStateValue, 0)
 	if val != 1 {
 		t.Fatalf("mode: got %f want 1 (heat)", val)
@@ -347,7 +436,7 @@ func TestWriteProperty_FanSpeed(t *testing.T) {
 	_, conn, cleanup := startController(t)
 	defer cleanup()
 
-	writeValue(t, conn, ObjectTypeMultiStateValue, 1, 3) // FanMedium
+	writeUnsigned(t, conn, ObjectTypeMultiStateValue, 1, 3) // FanMedium
 	val := readValue(t, conn, ObjectTypeMultiStateValue, 1)
 	if val != 3 {
 		t.Fatalf("fan_speed: got %f want 3 (medium)", val)
@@ -396,6 +485,61 @@ func TestWriteProperty_FaultCode(t *testing.T) {
 	val := readValue(t, conn, ObjectTypeAnalogValue, 3)
 	if val != 42 {
 		t.Fatalf("fault_code: got %f want 42", val)
+	}
+}
+
+// --- PresentValue datatype per object type ---
+// Each object type uses its BACnet datatype on the wire — Real for Analog,
+// Enumerated for Binary Value, Unsigned for Multi-State Value — for both reads
+// (encoding) and writes (a mismatched datatype is rejected).
+
+func TestReadProperty_ValueTagsPerObjectType(t *testing.T) {
+	_, conn, cleanup := startController(t)
+	defer cleanup()
+
+	cases := []struct {
+		name    string
+		objType uint16
+		inst    uint32
+		wantTag uint8
+	}{
+		{"analog is Real", ObjectTypeAnalogValue, 0, objects.TagReal},
+		{"binary is Enumerated", ObjectTypeBinaryValue, 0, objects.TagEnumerated},
+		{"multistate is Unsigned", ObjectTypeMultiStateValue, 0, objects.TagUnsignedInteger},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := sendAndReceive(t, conn, buildReadProperty(tc.objType, tc.inst, objects.PropertyIdPresentValue))
+			if got := complexACKValueTag(t, resp); got != tc.wantTag {
+				t.Fatalf("value tag: got %d want %d", got, tc.wantTag)
+			}
+		})
+	}
+}
+
+func TestWriteProperty_RejectsMismatchedDatatype(t *testing.T) {
+	// A value whose datatype doesn't match the object type is rejected with
+	// invalid-data-type, not silently coerced — including a Signed integer to a
+	// Multi-State Value (a Multi-State expects Unsigned).
+	cases := []struct {
+		name    string
+		objType uint16
+		inst    uint32
+		value   objects.APDUPayload
+	}{
+		{"Real to Multi-State", ObjectTypeMultiStateValue, 0, objects.EncReal(2)},
+		{"Signed to Multi-State", ObjectTypeMultiStateValue, 0, encSignedInteger(2)},
+		{"Real to Binary", ObjectTypeBinaryValue, 0, objects.EncReal(0)},
+		{"Unsigned to Analog", ObjectTypeAnalogValue, 0, objects.EncUnsignedInteger16(25)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, conn, cleanup := startController(t)
+			defer cleanup()
+
+			resp := sendAndReceive(t, conn, buildWritePropertyValue(t, tc.objType, tc.inst, tc.value))
+			assertErrorResponse(t, resp, ErrorClassProperty, ErrorCodeInvalidDataType)
+		})
 	}
 }
 
